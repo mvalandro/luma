@@ -3,15 +3,31 @@ import time
 import cv2
 import mediapipe as mp
 from gpiozero import PWMLED
+import mariadb
+from datetime import datetime
 
 # === Configurazione porta seriale ===
-# Modifica '/dev/ttyACM0' se il tuo Arduino Ã¨ su un altro device
 try:
     ser = serial.Serial('/dev/ttyACM0', 9600, timeout=1)
     time.sleep(2)  # breve pausa per lasciar inizializzare l'Arduino
 except serial.SerialException as e:
     print(f"Errore nell'aprire la seriale: {e}")
     exit(1)
+
+# === Connessione al database MariaDB ===
+try:
+    db_conn = mariadb.connect(
+        user="luma-remote",
+        password="lumapi",
+        host="localhost",
+        port=3306,
+        database="dbo_luma_main"
+    )
+    db_cursor = db_conn.cursor()
+    print("Connessione a MariaDB riuscita.")
+except mariadb.Error as e:
+    print(f"Errore nella connessione a MariaDB: {e}")
+    db_conn = None
 
 # === GPIO: LED PWM ===
 led = PWMLED(17)
@@ -27,7 +43,7 @@ hands = mp_hands.Hands(
 mp_draw = mp.solutions.drawing_utils
 
 # === Variabili di stato per gesture/LED ===
-last_finger_count = None      # None = nessuna mano rilevata in precedenza
+last_finger_count = None
 stable_since = None
 last_action_time = 0
 current_brightness = 0.0
@@ -43,6 +59,24 @@ def smooth_set_brightness(target, duration=0.3, steps=10):
     current_brightness = target
     led.value = target
 
+# === Funzione per salvare i dati nel database ===
+def salva_brightness(brightness_value):
+    if db_conn is None:
+        print("Connessione DB non disponibile, salto il salvataggio.")
+        return
+
+    try:
+        now = datetime.now()
+        query = """
+            INSERT INTO lumaBrightnessSaves (percentageBrightness, actionLocation, saveDate)
+            VALUES (?, ?, ?)
+        """
+        db_cursor.execute(query, (int(brightness_value * 100), "Da codice python", now))
+        db_conn.commit()
+        print(f"Salvato nel DB: {int(brightness_value * 100)}% @ {now}")
+    except mariadb.Error as e:
+        print(f"Errore salvataggio su DB: {e}")
+
 # === Inizializza la videocamera ===
 cap = cv2.VideoCapture(0)
 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
@@ -53,31 +87,26 @@ print("Attendo dati da Arduino...")
 
 try:
     while True:
-        # 1) Leggi una riga dalla seriale (fino a timeout=1s)
         raw = ser.readline().decode(errors='ignore').strip()
         distanza_cm = None
 
         if raw.startswith("Distanza:"):
-            # Mi aspetto stringhe "Distanza: XX.X cm"
             try:
-                parts = raw.split()       # ["Distanza:", "23.7", "cm"]
+                parts = raw.split()
                 distanza_cm = float(parts[1])
             except (IndexError, ValueError):
                 distanza_cm = None
 
         if distanza_cm is None:
-            # nessun valore valido, riprovo
             continue
 
         print(f"[Seriale] Distanza misurata: {distanza_cm:.1f} cm")
 
-        # 2) Se la distanza Ã¨ tra 10 e 200 cm, attivo la camera+gesture
         if 10.0 < distanza_cm < 200.0:
             if not camera_attiva:
                 camera_attiva = True
-                print("Distanza < 200 cm â†’ Attivo riconoscimento gesture + LED")
+                print("Distanza < 200 cm → Attivo riconoscimento gesture + LED")
 
-            # Leggo un frame
             ret, frame = cap.read()
             if not ret:
                 continue
@@ -86,33 +115,29 @@ try:
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             results = hands.process(rgb)
 
-            # 3) Determino se la mano Ã¨ presente
             hand_present = bool(results.multi_hand_landmarks)
-
             finger_count = 0
+
             if hand_present:
-                # Qui rileviamo anche se Ã¨ mano sinistra o destra:
-                handed_label = results.multi_handedness[0].classification[0].label  # â† aggiunto
+                handed_label = results.multi_handedness[0].classification[0].label
 
                 for hand_landmarks in results.multi_hand_landmarks:
                     mp_draw.draw_landmarks(frame, hand_landmarks, mp_hands.HAND_CONNECTIONS)
 
-                    tips = [4, 8, 12, 16, 20]  # Pollice, indice, medio, anulare, mignolo
+                    tips = [4, 8, 12, 16, 20]
                     fingers = []
 
-                    # Pollice: confronto asse X diverso per mano destra o sinistra
-                    if handed_label == "Right":  # mano destra
+                    if handed_label == "Right":
                         if hand_landmarks.landmark[tips[0]].x < hand_landmarks.landmark[tips[0] - 1].x:
                             fingers.append(1)
                         else:
                             fingers.append(0)
-                    else:  # mano sinistra
+                    else:
                         if hand_landmarks.landmark[tips[0]].x > hand_landmarks.landmark[tips[0] - 1].x:
                             fingers.append(1)
                         else:
                             fingers.append(0)
 
-                    # Altre dita: confronto su Y con la PIP (identico per entrambe le mani)
                     for i in range(1, 5):
                         if hand_landmarks.landmark[tips[i]].y < hand_landmarks.landmark[tips[i] - 2].y:
                             fingers.append(1)
@@ -121,10 +146,8 @@ try:
 
                     finger_count = sum(fingers)
             else:
-                # Mano non presente: evito di forzare finger_count = 0
                 finger_count = None
 
-            # 4) Logica di stabilitÃ  + cooldown (solo se la mano Ã¨ presente)
             current_time = time.time()
             if hand_present:
                 if last_finger_count is None or finger_count != last_finger_count:
@@ -135,19 +158,23 @@ try:
                         last_action_time = current_time
 
                         if finger_count == 0:
-                            print("Mano chiusa â†’ LED spento")
+                            print("Mano chiusa → LED spento")
                             smooth_set_brightness(0.0)
+                            salva_brightness(current_brightness)
+
                         elif finger_count == 5:
-                            print("Mano aperta â†’ LED al massimo")
+                            print("Mano aperta → LED al massimo")
                             smooth_set_brightness(1.0)
+                            salva_brightness(current_brightness)
+
                         else:
                             new_brightness = finger_count / 5.0
-                            print(f"{finger_count} dita â†’ LuminositÃ  LED = {new_brightness:.1f}")
+                            print(f"{finger_count} dita → Luminosità LED = {new_brightness:.1f}")
                             smooth_set_brightness(new_brightness)
+                            salva_brightness(current_brightness)
 
                         stable_since = None
 
-            # 5) Overlay su frame
             if hand_present:
                 cv2.putText(frame, f"Dita: {finger_count}", (10, 30),
                             cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
@@ -166,9 +193,8 @@ try:
                 break
 
         else:
-            # Distanza non nella soglia â†’ spengo camera/gesture (se erano attive)
             if camera_attiva:
-                print("Distanza â‰¥ 200 cm (o â‰¤ 10 cm) â†’ Disattivo riconoscimento gesture + LED")
+                print("Distanza ≥ 200 cm (o ≤ 10 cm) → Disattivo riconoscimento gesture + LED")
                 camera_attiva = False
                 cv2.destroyAllWindows()
             time.sleep(0.05)
@@ -177,9 +203,11 @@ except KeyboardInterrupt:
     print("\nInterrotto manualmente.")
 
 finally:
-    # Cleanup finale
     cap.release()
     cv2.destroyAllWindows()
     led.value = 0
     ser.close()
     print("Programma terminato. LED spento e seriale chiusa.")
+    if db_conn:
+        db_conn.close()
+        print("Connessione a MariaDB chiusa.")
